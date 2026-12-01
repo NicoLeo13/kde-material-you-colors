@@ -16,28 +16,72 @@ use kde_material_you_colors::wallpaper::{
     self, ConfigAndWallpaperWatcher, WallpaperSource, WatchEvent,
 };
 
-const AUTOSTART_DESKTOP_ENTRY: &str = "[Desktop Entry]
+fn resolve_exec_path_from(
+    executable_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> String {
+    if let Some(dir) = executable_dir {
+        let candidate = dir.join("kde-material-you-colors");
+        if candidate.exists() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    if let Some(exe) = current_exe {
+        return exe.to_string_lossy().into_owned();
+    }
+    "kde-material-you-colors".to_string()
+}
+
+fn resolve_desktop_exec_path() -> String {
+    let exe_dir = dirs::executable_dir();
+    let current_exe = std::env::current_exe().ok();
+    resolve_exec_path_from(exe_dir.as_deref(), current_exe.as_deref())
+}
+
+fn format_desktop_exec(exec_path: &str, extra_args: Option<&str>) -> String {
+    let quoted = if exec_path.contains(char::is_whitespace) {
+        format!("\"{exec_path}\"")
+    } else {
+        exec_path.to_string()
+    };
+    match extra_args {
+        Some(args) if !args.trim().is_empty() => format!("{quoted} {}", args.trim()),
+        _ => quoted,
+    }
+}
+
+fn build_autostart_desktop_entry(exec_path: &str) -> String {
+    let exec_line = format_desktop_exec(exec_path, None);
+    format!(
+        "[Desktop Entry]
 Type=Application
 Name=KDE Material You Colors
 Comment=Automatic Material You Colors Generator from your wallpaper for the Plasma Desktop
-Exec=kde-material-you-colors
+Exec={exec_line}
 Icon=preferences-desktop-color
 Terminal=false
 Categories=Qt;KDE;Settings;
 OnlyShowIn=KDE;
 X-KDE-autostart-after=panel
-";
+"
+    )
+}
 
-const LAUNCHER_DESKTOP_ENTRY: &str = "[Desktop Entry]
+fn build_launcher_desktop_entry(exec_path: &str) -> String {
+    let exec_line = format_desktop_exec(exec_path, Some("--gui"));
+    format!(
+        "[Desktop Entry]
 Type=Application
 Name=KDE Material You Colors Settings
 Comment=Configure Material You dynamic colors for KDE Plasma
-Exec=kde-material-you-colors --gui
+Exec={exec_line}
 Icon=preferences-desktop-color
 Terminal=false
 Categories=Qt;KDE;Settings;DesktopSettings;
 OnlyShowIn=KDE;
-";
+"
+    )
+}
 
 fn is_kde_session_from_env(
     xdg_current_desktop: Option<&str>,
@@ -235,7 +279,8 @@ async fn main() -> Result<()> {
         let autostart_path = paths
             .config_dir
             .join("autostart/kde-material-you-colors.desktop");
-        write_desktop_file(&autostart_path, AUTOSTART_DESKTOP_ENTRY)?;
+        let exec_path = resolve_desktop_exec_path();
+        write_desktop_file(&autostart_path, &build_autostart_desktop_entry(&exec_path))?;
         tracing::info!("Installed autostart entry at {}", autostart_path.display());
         return Ok(());
     }
@@ -244,7 +289,8 @@ async fn main() -> Result<()> {
         let launcher_path = paths
             .data_dir
             .join("applications/kde-material-you-colors.desktop");
-        write_desktop_file(&launcher_path, LAUNCHER_DESKTOP_ENTRY)?;
+        let exec_path = resolve_desktop_exec_path();
+        write_desktop_file(&launcher_path, &build_launcher_desktop_entry(&exec_path))?;
         tracing::info!("Installed application launcher at {}", launcher_path.display());
         return Ok(());
     }
@@ -546,15 +592,46 @@ mod tests {
         assert!(!resolve_effective_light_mode(&cfg, &paths));
 
         let desktop_path = tmp.path().join("autostart/kde-material-you-colors.desktop");
-        write_desktop_file(&desktop_path, AUTOSTART_DESKTOP_ENTRY).unwrap();
+        let autostart_entry = build_autostart_desktop_entry("/home/test/.local/bin/kde-material-you-colors");
+        write_desktop_file(&desktop_path, &autostart_entry).unwrap();
         let content = std::fs::read_to_string(&desktop_path).unwrap();
-        assert!(content.contains("Exec=kde-material-you-colors"));
+        assert!(content.contains("Exec=/home/test/.local/bin/kde-material-you-colors\n"));
         assert!(content.contains("OnlyShowIn=KDE;"));
 
         let launcher_path = tmp.path().join("applications/kde-material-you-colors.desktop");
-        write_desktop_file(&launcher_path, LAUNCHER_DESKTOP_ENTRY).unwrap();
+        let launcher_entry = build_launcher_desktop_entry("/home/test/.local/bin/kde-material-you-colors");
+        write_desktop_file(&launcher_path, &launcher_entry).unwrap();
         let launcher_content = std::fs::read_to_string(&launcher_path).unwrap();
+        assert!(launcher_content.contains("Exec=/home/test/.local/bin/kde-material-you-colors --gui\n"));
         assert!(launcher_content.contains("OnlyShowIn=KDE;"));
+    }
+
+    #[test]
+    fn test_resolve_exec_path_from() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fallback_exe = tmp.path().join("target/release/kde-material-you-colors");
+
+        // When executable_dir does not contain the binary, fall back to current_exe
+        assert_eq!(
+            resolve_exec_path_from(Some(&bin_dir), Some(&fallback_exe)),
+            fallback_exe.to_string_lossy()
+        );
+
+        // When executable_dir contains kde-material-you-colors, prefer it
+        let installed = bin_dir.join("kde-material-you-colors");
+        std::fs::write(&installed, "").unwrap();
+        assert_eq!(
+            resolve_exec_path_from(Some(&bin_dir), Some(&fallback_exe)),
+            installed.to_string_lossy()
+        );
+
+        // Quoting when path contains spaces
+        assert_eq!(
+            format_desktop_exec("/tmp/my path/kde-material-you-colors", Some("--gui")),
+            "\"/tmp/my path/kde-material-you-colors\" --gui"
+        );
     }
 
     #[test]
