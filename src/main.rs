@@ -24,6 +24,7 @@ Exec=kde-material-you-colors
 Icon=preferences-desktop-color
 Terminal=false
 Categories=Qt;KDE;Settings;
+OnlyShowIn=KDE;
 X-KDE-autostart-after=panel
 ";
 
@@ -35,7 +36,50 @@ Exec=kde-material-you-colors --gui
 Icon=preferences-desktop-color
 Terminal=false
 Categories=Qt;KDE;Settings;DesktopSettings;
+OnlyShowIn=KDE;
 ";
+
+fn is_kde_session_from_env(
+    xdg_current_desktop: Option<&str>,
+    kde_full_session: Option<&str>,
+    desktop_session: Option<&str>,
+) -> bool {
+    if let Some(desktop) = xdg_current_desktop {
+        let trimmed = desktop.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .split(':')
+                .any(|part| part.trim().eq_ignore_ascii_case("kde"));
+        }
+    }
+
+    if let Some(full) = kde_full_session {
+        let trimmed = full.trim();
+        if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+            return true;
+        }
+    }
+
+    if let Some(session) = desktop_session {
+        let lower = session.trim().to_ascii_lowercase();
+        if lower == "kde" || lower.contains("plasma") {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn is_kde_session() -> bool {
+    let xdg = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    let kde_full = std::env::var("KDE_FULL_SESSION").ok();
+    let desktop_session = std::env::var("DESKTOP_SESSION").ok();
+    is_kde_session_from_env(
+        xdg.as_deref(),
+        kde_full.as_deref(),
+        desktop_session.as_deref(),
+    )
+}
 
 /// Resolve whether Light mode is active by checking explicit config/CLI `light` first,
 /// and falling back to `~/.config/kdeglobals` (`MaterialYouLight` vs `MaterialYouDark` or SHA-1 hash).
@@ -208,17 +252,28 @@ async fn main() -> Result<()> {
     let pid_file = dbus_client::default_pid_file_path();
 
     if cli.gui {
-        let daemon_running = std::fs::read_to_string(&pid_file)
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .map(dbus_client::is_pid_alive)
-            .unwrap_or(false);
-        if !daemon_running {
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = Command::new(exe).spawn();
+        if is_kde_session() {
+            let daemon_running = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .map(dbus_client::is_pid_alive)
+                .unwrap_or(false);
+            if !daemon_running {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = Command::new(exe).spawn();
+                }
             }
         }
         return gui::run_settings_window(config_path, paths.runtime_json_path());
+    }
+
+    if !cli.stop && !is_kde_session() {
+        tracing::info!(
+            "Skipping kde-material-you-colors daemon startup: current session is not KDE Plasma (XDG_CURRENT_DESKTOP={:?}, DESKTOP_SESSION={:?})",
+            std::env::var("XDG_CURRENT_DESKTOP").ok(),
+            std::env::var("DESKTOP_SESSION").ok(),
+        );
+        return Ok(());
     }
 
     let _instance_guard = match dbus_client::signal_existing_or_acquire(&pid_file, cli.stop)? {
@@ -494,5 +549,31 @@ mod tests {
         write_desktop_file(&desktop_path, AUTOSTART_DESKTOP_ENTRY).unwrap();
         let content = std::fs::read_to_string(&desktop_path).unwrap();
         assert!(content.contains("Exec=kde-material-you-colors"));
+        assert!(content.contains("OnlyShowIn=KDE;"));
+
+        let launcher_path = tmp.path().join("applications/kde-material-you-colors.desktop");
+        write_desktop_file(&launcher_path, LAUNCHER_DESKTOP_ENTRY).unwrap();
+        let launcher_content = std::fs::read_to_string(&launcher_path).unwrap();
+        assert!(launcher_content.contains("OnlyShowIn=KDE;"));
+    }
+
+    #[test]
+    fn test_is_kde_session_from_env() {
+        assert!(is_kde_session_from_env(Some("KDE"), None, None));
+        assert!(is_kde_session_from_env(Some("plasma:KDE"), None, None));
+        assert!(!is_kde_session_from_env(
+            Some("KineticWE"),
+            Some("true"),
+            Some("kineticwe")
+        ));
+        assert!(!is_kde_session_from_env(Some("GNOME"), None, None));
+        assert!(is_kde_session_from_env(None, Some("true"), None));
+        assert!(is_kde_session_from_env(Some(""), None, Some("plasma")));
+        assert!(!is_kde_session_from_env(
+            None,
+            None,
+            Some("kineticwe")
+        ));
+        assert!(!is_kde_session_from_env(None, None, None));
     }
 }
